@@ -1,3 +1,4 @@
+// routes/paymentRoutes.js
 const express = require('express');
 const moment = require('moment');
 const { v4: uuidv4 } = require('uuid');
@@ -7,17 +8,38 @@ const Transaction = require('../models/Transaction');
 
 const router = express.Router();
 
-/** ========= Helpers ========= **/
+/* ======================= Helpers ======================= */
 
 const round2 = n => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
-// Compute discount server-side (adjust to match your Store schema)
+// keep to 2dp string
+const twoDpStr = n => round2(n).toFixed(2);
+
+// ASCII-only sanitizers (UPI guidelines)
+const asciiClean = (s, max = 35) =>
+  (String(s ?? '')
+    .replace(/[^A-Za-z0-9 ._\-]/g, '')
+    .slice(0, max)) || '';
+
+const cleanPn = s => asciiClean(s, 50);  // Payee Name max ~50
+const cleanTn = s => asciiClean(s, 35);  // Note (tn) ~35
+
+// UPI transaction reference (<= 35, alnum/_ only)
+const cleanTr = s =>
+  (String(s ?? '')
+    .replace(/[^A-Za-z0-9_]/g, '')
+    .slice(0, 35)) || uuidv4().replace(/-/g, '').slice(0, 16);
+
+// basic VPA validation (not perfect, but helpful)
+const isValidVpa = vpa => /^[a-z0-9](?:[a-z0-9._-]{1,63})@[a-z]{2,64}$/i.test(String(vpa || '').trim());
+
+// Compute discount server-side
 function computeDiscount(store, bill) {
   const amount = Number(bill) || 0;
   if (!store) return { discount: 0, payable: amount };
 
-  const pct = Number(store.discountPercent || 0); // e.g., 10 for 10%
-  const flat = Number(store.flatDiscount || 0);   // optional: e.g., 50
+  const pct = Number(store.discountPercent || 0);
+  const flat = Number(store.flatDiscount || 0);
   const min  = Number(store.minBillForDiscount || 0);
 
   let discount = 0;
@@ -30,7 +52,7 @@ function computeDiscount(store, bill) {
   return { discount: round2(discount), payable };
 }
 
-// Parse "key=value&key2=value2" from UPI response
+// Parse "k=v&k2=v2" → lowercased keys
 function parseUpiResponse(str) {
   if (!str) return {};
   return str.split('&').reduce((acc, pair) => {
@@ -44,15 +66,10 @@ function parseUpiResponse(str) {
   }, {});
 }
 
-/** ========= UPI Intent Flow ========= **/
+/* ================== UPI Intent Flow ================== */
 
 /**
  * POST /api/pay/initiate
- * UPI-Intent MODE (no Razorpay):
- * - Calculates discounted amount server-side
- * - Creates a Transaction with paymentStatus "pending"
- * - Returns orderId + UPI params for the client to open UPI chooser
- *
  * Body: { storeId: string, billAmount: number, userId?: string, note?: string }
  */
 router.post('/initiate', async (req, res) => {
@@ -66,10 +83,10 @@ router.post('/initiate', async (req, res) => {
     const store = await Store.findById(storeId);
     if (!store) return res.status(404).json({ error: 'Store not found' });
 
-    // Adjust field name if your Store keeps VPA differently (e.g., store.upiVpa)
-    const storeVpa = store.vpa || store.upiVpa;
-    if (!storeVpa) {
-      return res.status(400).json({ error: 'Store VPA not configured' });
+    // Adjust if your model uses a different field name
+    const storeVpaRaw = (store.vpa || store.upiVpa || '').trim().toLowerCase();
+    if (!isValidVpa(storeVpaRaw)) {
+      return res.status(400).json({ error: 'Store VPA not configured or invalid' });
     }
 
     const { discount, payable } = computeDiscount(store, billAmount);
@@ -77,43 +94,40 @@ router.post('/initiate', async (req, res) => {
       return res.status(400).json({ error: 'Invalid payable amount after discount' });
     }
 
-    const orderId = uuidv4(); // use as txnRef (tr)
-    const upiNote = note || `Lizht order ${orderId}`;
+    // Generate orderId and sanitize UPI params
+    const orderId = cleanTr(uuidv4().replace(/-/g, '')); // use as tr
+    const upiNote = cleanTn(note || `Lizht order ${orderId}`);
+    const pn = cleanPn(store.name || 'Merchant');        // Payee name
+    const pa = storeVpaRaw;                              // Payee VPA
+    const am = twoDpStr(payable);                        // Amount string
+    const tr = cleanTr(orderId);                         // txnRef
+    const cu = 'INR';
 
-    // Record transaction as pending (reuse your existing model)
+    // Record transaction as pending
     const txn = await Transaction.create({
       storeId,
       userId,
       billAmount: round2(billAmount),
       discountPercent: Number(store.discountPercent || 0),
-      discountedAmount: payable,
-      paymentStatus: 'pending', // keep your existing states: pending/success/failed
-      // Keep UPI-specific details inside a nested object (won't break strict schemas)
+      discountedAmount: round2(payable),
+      paymentStatus: 'pending',
       upi: {
-        orderId,
-        vpa: storeVpa,
+        orderId: tr,      // keep same as tr
+        vpa: pa,
         note: upiNote,
-        currency: 'INR'
+        currency: cu
       }
     });
 
-    // Return what the client needs to build the UPI URI
     return res.status(200).json({
       message: 'UPI txn initiated',
-      orderId,                             // use as txnRef (tr)
+      orderId: tr,                           // echo tr as orderId
       originalAmount: round2(billAmount),
-      discountedAmount: payable,
-      currency: 'INR',
+      discountedAmount: round2(payable),
+      currency: cu,
       store: store.name,
       transactionId: txn._id,
-      upi: {
-        pa: storeVpa,                      // payee VPA
-        pn: store.name || 'Merchant',      // payee name
-        am: payable.toFixed(2),            // amount (string with 2 decimals)
-        tr: orderId,                       // txnRef
-        tn: upiNote,                       // note
-        cu: 'INR'                          // currency
-      }
+      upi: { pa, pn, am, tr, tn: upiNote, cu }
     });
   } catch (err) {
     console.error('UPI INITIATE ERROR:', err);
@@ -123,14 +137,8 @@ router.post('/initiate', async (req, res) => {
 
 /**
  * POST /api/pay/verify
- * Reused path to CAPTURE UPI RESULT (so you don’t have to change frontend route name)
- *
- * Body: {
- *   orderId,            // the orderId we returned in /initiate (also used as tr)
- *   transactionId,      // your DB txn id (optional but preferred)
- *   response,           // raw string from UPI intent (e.g., "Status=SUCCESS&txnId=...&txnRef=...")
- *   resultCode          // Android activity resultCode (int). Non-OK often means user cancelled.
- * }
+ * Body: { orderId, transactionId, response, resultCode }
+ * - resultCode: Android Activity result (RESULT_OK = -1, RESULT_CANCELED = 0)
  */
 router.post('/verify', async (req, res) => {
   try {
@@ -144,33 +152,39 @@ router.post('/verify', async (req, res) => {
     const txn = await Transaction.findOne(findQuery);
     if (!txn) return res.status(404).json({ error: 'Transaction not found' });
 
-    // If already finalized, be idempotent
-    if (['success', 'failed'].includes((txn.paymentStatus || '').toLowerCase())) {
+    // Idempotent final states
+    const current = String(txn.paymentStatus || '').toLowerCase();
+    if (current === 'success' || current === 'failed') {
       return res.status(200).json({ message: 'Already finalized', transaction: txn });
     }
 
-    // Interpret the UPI response
+    // Interpret the UPI result
     let status = 'pending';
     let upiTxnId, upiApprovalRefNo, upiTxnRef;
 
-    if (Number(resultCode) && Number(resultCode) !== 0 && !response) {
-      // Many apps set non-OK resultCode when user cancels & send no response
-      status = 'failed'; // treat as cancelled/failed for your schema
-    } else {
+    const rc = Number(resultCode);
+    if (Number.isFinite(rc)) {
+      if (rc === 0 && !response) {
+        // RESULT_CANCELED and no payload → treat as failed/cancelled
+        status = 'failed';
+      }
+      // RESULT_OK (-1) without response → treat as pending (some apps do this)
+    }
+
+    if (response) {
       const map = parseUpiResponse(response);
       const s = (map['status'] || '').toLowerCase();
-
       if (s === 'success') status = 'success';
-      else if (s === 'submitted') status = 'pending'; // bank pending; keep pending
+      else if (s === 'submitted') status = 'pending';
       else if (s === 'failure' || s === 'failed') status = 'failed';
-      else status = 'pending'; // unknown => pending
+      else status = status; // keep previous decision
 
-      upiTxnId = map['txnid'] || map['txn_id'] || map['txnId'];
+      upiTxnId = map['txnid'] || map['txn_id'] || map['txnid'] || map['txnId'];
       upiApprovalRefNo = map['approvalrefno'] || map['approval_ref_no'];
       upiTxnRef = map['txnref'] || map['tr'] || orderId;
     }
 
-    // Update transaction
+    // Update & save
     txn.paymentStatus = status;
     txn.upi = {
       ...(txn.upi || {}),
@@ -195,12 +209,9 @@ router.post('/verify', async (req, res) => {
   }
 });
 
-/** ========= Reporting (unchanged logic) ========= **/
+/* ================== Reporting & Lists ================== */
 
-/**
- * GET /api/pay/daily-report/:storeId
- * - Daily summary (success transactions only)
- */
+/** GET /api/pay/daily-report/:storeId */
 router.get('/daily-report/:storeId', async (req, res) => {
   try {
     const { storeId } = req.params;
@@ -223,7 +234,7 @@ router.get('/daily-report/:storeId', async (req, res) => {
       storeName: transactions[0]?.storeId?.name || '',
       date: moment().format('YYYY-MM-DD'),
       totalTransactions: transactions.length,
-      totalCollected,
+      totalCollected: round2(totalCollected),
       transactions: transactions.map(txn => ({
         billAmount: txn.billAmount,
         discountPercent: txn.discountPercent,
@@ -238,10 +249,7 @@ router.get('/daily-report/:storeId', async (req, res) => {
   }
 });
 
-/**
- * GET /api/pay/daily-report/:storeId/csv
- * - CSV export of today’s successful transactions
- */
+/** GET /api/pay/daily-report/:storeId/csv */
 router.get('/daily-report/:storeId/csv', async (req, res) => {
   try {
     const { storeId } = req.params;
@@ -259,14 +267,13 @@ router.get('/daily-report/:storeId/csv', async (req, res) => {
       return res.status(404).json({ message: 'No transactions found for today' });
     }
 
-    // Lazy CSV (no external lib): simple header + rows
     const rows = [
       ['Time', 'Bill Amount', 'Discount %', 'Discounted Amount'],
       ...transactions.map(txn => ([
         moment(txn.createdAt).format('HH:mm'),
-        txn.billAmount,
-        txn.discountPercent,
-        txn.discountedAmount
+        round2(txn.billAmount),
+        Number(txn.discountPercent || 0),
+        round2(txn.discountedAmount || 0)
       ]))
     ];
     const csv = rows.map(r => r.map(x => `"${String(x).replace(/"/g, '""')}"`).join(',')).join('\n');
@@ -280,10 +287,7 @@ router.get('/daily-report/:storeId/csv', async (req, res) => {
   }
 });
 
-/**
- * GET /api/pay/transactions
- * - All transactions (latest first)
- */
+/** GET /api/pay/transactions */
 router.get('/transactions', async (_req, res) => {
   try {
     const transactions = await Transaction.find()
@@ -314,10 +318,7 @@ router.get('/transactions', async (_req, res) => {
   }
 });
 
-/**
- * GET /api/pay/transactions/store/:storeId
- * - Store-specific transactions
- */
+/** GET /api/pay/transactions/store/:storeId */
 router.get('/transactions/store/:storeId', async (req, res) => {
   try {
     const { storeId } = req.params;
