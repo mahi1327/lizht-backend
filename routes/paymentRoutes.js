@@ -97,10 +97,11 @@ router.post('/initiate', async (req, res) => {
     // Generate orderId and sanitize UPI params
     const orderId = cleanTr(uuidv4().replace(/-/g, '')); // use as tr
     const upiNote = cleanTn(note || `Lizht order ${orderId}`);
-    const pn = cleanPn(store.name || 'Merchant');        // Payee name
-    const pa = storeVpaRaw;                              // Payee VPA
-    const am = twoDpStr(payable);                        // Amount string
-    const tr = cleanTr(orderId);                         // txnRef
+    // ✅ Prefer bank-verified display name if present
+    const pn = cleanPn(store.upiDisplayName || store.name || 'Merchant');
+    const pa = storeVpaRaw;
+    const am = twoDpStr(payable);
+    const tr = cleanTr(orderId);
     const cu = 'INR';
 
     // Record transaction as pending
@@ -177,9 +178,9 @@ router.post('/verify', async (req, res) => {
       if (s === 'success') status = 'success';
       else if (s === 'submitted') status = 'pending';
       else if (s === 'failure' || s === 'failed') status = 'failed';
-      else status = status; // keep previous decision
 
-      upiTxnId = map['txnid'] || map['txn_id'] || map['txnid'] || map['txnId'];
+      // cleaned mapping
+      upiTxnId = map['txnid'] || map['txn_id'] || map['txnId'];
       upiApprovalRefNo = map['approvalrefno'] || map['approval_ref_no'];
       upiTxnRef = map['txnref'] || map['tr'] || orderId;
     }
