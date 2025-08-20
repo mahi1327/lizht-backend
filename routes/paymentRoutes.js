@@ -5,6 +5,7 @@ const moment = require('moment');
 
 const Store = require('../models/Store');
 const Transaction = require('../models/Transaction');
+const { authRequired } = require('../utils/auth'); // <-- NEW: use your existing auth
 
 const router = express.Router();
 
@@ -66,7 +67,7 @@ function buildRazorpayButtonHTML(store) {
 /**
  * GET /api/pay/button/:storeId
  * Opens a minimal page that contains only the Razorpay Payment Button for that store.
- * Use a Chrome Custom Tab or WebView in the Android app to open this URL.
+ * Use a WebView in the Android app to open this URL.
  */
 router.get('/button/:storeId', async (req, res) => {
   try {
@@ -156,7 +157,7 @@ router.post('/razorpay/webhook', express.raw({ type: '*/*' }), async (req, res) 
         $set: {
           storeId,                     // may be null if not mapped
           userId: null,                // not available from webhook
-          billAmount: amountInr,       // if you later pass original bill via notes, you can store that instead
+          billAmount: amountInr,       // if you pass original bill via notes, set that instead
           discountPercent: null,       // unknown from webhook
           discountedAmount: amountInr, // equals paid amount
           paymentStatus: status,
@@ -299,6 +300,73 @@ router.get('/transactions/store/:storeId', async (req, res) => {
   } catch (err) {
     console.error('STORE TXN ERROR:', err);
     res.status(500).json({ error: 'Failed to fetch store transactions' });
+  }
+});
+
+/* ================== NEW: User-scoped lists ================== */
+
+/** GET /api/pay/transactions/mine (requires auth) */
+router.get('/transactions/mine', authRequired, async (req, res) => {
+  try {
+    const userId = req.user?.id || req.user?._id || req.user; // depends on your auth
+    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+
+    const txns = await Transaction.find({ userId }).sort({ createdAt: -1 })
+      .populate('storeId', 'name');
+
+    const formatted = txns.map(txn => ({
+      transactionId: txn._id,
+      userId: txn.userId,
+      storeName: txn.storeId?.name || '',
+      billAmount: txn.billAmount,
+      discountPercent: txn.discountPercent,
+      discountedAmount: txn.discountedAmount,
+      paymentStatus: txn.paymentStatus,
+      provider: txn.provider,
+      providerPaymentId: txn.providerPaymentId,
+      method: txn.method,
+      currency: txn.currency,
+      metadata: txn.metadata,
+      createdAt: txn.createdAt
+    }));
+
+    res.status(200).json(formatted);
+  } catch (err) {
+    console.error('MINE TXN LIST ERROR:', err);
+    res.status(500).json({ error: 'Failed to fetch my transactions' });
+  }
+});
+
+/** GET /api/pay/transactions/store/:storeId/mine (requires auth) */
+router.get('/transactions/store/:storeId/mine', authRequired, async (req, res) => {
+  try {
+    const userId = req.user?.id || req.user?._id || req.user;
+    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+
+    const { storeId } = req.params;
+    const txns = await Transaction.find({ storeId, userId }).sort({ createdAt: -1 })
+      .populate('storeId', 'name');
+
+    const formatted = txns.map(txn => ({
+      transactionId: txn._id,
+      userId: txn.userId,
+      storeName: txn.storeId?.name || '',
+      billAmount: txn.billAmount,
+      discountPercent: txn.discountPercent,
+      discountedAmount: txn.discountedAmount,
+      paymentStatus: txn.paymentStatus,
+      provider: txn.provider,
+      providerPaymentId: txn.providerPaymentId,
+      method: txn.method,
+      currency: txn.currency,
+      metadata: txn.metadata,
+      createdAt: txn.createdAt
+    }));
+
+    res.status(200).json(formatted);
+  } catch (err) {
+    console.error('STORE MINE TXN ERROR:', err);
+    res.status(500).json({ error: 'Failed to fetch my store transactions' });
   }
 });
 
