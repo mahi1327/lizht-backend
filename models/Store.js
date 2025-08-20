@@ -1,42 +1,30 @@
 const mongoose = require('mongoose');
 
-// Very light UPI VPA checker (keeps it permissive for real-world VPAs)
-const VPA_REGEX = /^[\w.\-]{2,256}@[A-Za-z]{2,64}$/;
-
 const storeSchema = new mongoose.Schema({
   name: { type: String, trim: true },
   address: { type: String, trim: true },
-  contact: { type: String, trim: true },          // Phone Number
-  timings: { type: String, trim: true },          // Shop Timings
+  contact: { type: String, trim: true },   // Phone Number
+  timings: { type: String, trim: true },   // Shop Timings
 
-  // Discounts (you already use discountPercent)
+  // Discounts
   discountPercent: { type: Number, min: 0, max: 100 },
 
   images: [String],
 
-  // NEW: UPI info for UPI Intent flow
-  vpa: {
+  // --- Razorpay Payment Button ---
+  paymentEnabled: { type: Boolean, default: false },
+  paymentProvider: {
     type: String,
-    trim: true,
-    // not "required" to avoid breaking existing docs; your route will enforce it
-    validate: {
-      validator: function (v) {
-        if (!v) return true;          // allow empty (legacy docs)
-        return VPA_REGEX.test(v);
-      },
-      message: 'Invalid UPI VPA format'
-    }
+    enum: ['razorpay_button', 'none'],
+    default: 'none'
   },
-  upiDisplayName: { type: String, trim: true },   // optional: shown as pn (payee name)
+  // e.g. "pl_R7YcagknTfkbi9"
+  razorpayButtonId: { type: String, trim: true, index: true },
 
-  active: {
-    type: Boolean,
-    default: true
-  },
-  createdAt: {
-    type: Date,
-    default: Date.now
-  }
-});
+  // Optional: store full Razorpay button snippet (form+script). If present, render verbatim.
+  razorpayButtonHtml: { type: String, trim: true },
+
+  active: { type: Boolean, default: true },
+}, { timestamps: true }); // adds createdAt & updatedAt automatically
 
 module.exports = mongoose.model('Store', storeSchema);

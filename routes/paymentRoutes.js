@@ -1,7 +1,7 @@
 // routes/paymentRoutes.js
 const express = require('express');
+const crypto = require('crypto');
 const moment = require('moment');
-const { v4: uuidv4 } = require('uuid');
 
 const Store = require('../models/Store');
 const Transaction = require('../models/Transaction');
@@ -15,198 +15,170 @@ const round2 = n => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 // keep to 2dp string
 const twoDpStr = n => round2(n).toFixed(2);
 
-// ASCII-only sanitizers (UPI guidelines)
-const asciiClean = (s, max = 35) =>
-  (String(s ?? '')
-    .replace(/[^A-Za-z0-9 ._\-]/g, '')
-    .slice(0, max)) || '';
-
-const cleanPn = s => asciiClean(s, 50);  // Payee Name max ~50
-const cleanTn = s => asciiClean(s, 35);  // Note (tn) ~35
-
-// UPI transaction reference (<= 35, alnum/_ only)
-const cleanTr = s =>
-  (String(s ?? '')
-    .replace(/[^A-Za-z0-9_]/g, '')
-    .slice(0, 35)) || uuidv4().replace(/-/g, '').slice(0, 16);
-
-// basic VPA validation (not perfect, but helpful)
-const isValidVpa = vpa => /^[a-z0-9](?:[a-z0-9._-]{1,63})@[a-z]{2,64}$/i.test(String(vpa || '').trim());
-
-// Compute discount server-side
-function computeDiscount(store, bill) {
-  const amount = Number(bill) || 0;
-  if (!store) return { discount: 0, payable: amount };
-
-  const pct = Number(store.discountPercent || 0);
-  const flat = Number(store.flatDiscount || 0);
-  const min  = Number(store.minBillForDiscount || 0);
-
-  let discount = 0;
-  if (!min || amount >= min) {
-    if (pct)  discount += (amount * pct) / 100;
-    if (flat) discount += flat;
-  }
-  discount = Math.min(discount, amount);
-  const payable = round2(amount - discount);
-  return { discount: round2(discount), payable };
-}
-
-// Parse "k=v&k2=v2" → lowercased keys
-function parseUpiResponse(str) {
-  if (!str) return {};
-  return str.split('&').reduce((acc, pair) => {
-    const i = pair.indexOf('=');
-    if (i > 0) {
-      const k = pair.substring(0, i).trim().toLowerCase();
-      const v = decodeURIComponent(pair.substring(i + 1) || '');
-      acc[k] = v;
-    }
-    return acc;
-  }, {});
-}
-
-/* ================== UPI Intent Flow ================== */
-
 /**
- * POST /api/pay/initiate
- * Body: { storeId: string, billAmount: number, userId?: string, note?: string }
+ * Render a very small HTML page with the Razorpay Payment Button embedded.
+ * Prefers `store.razorpayButtonHtml` (verbatim). Falls back to script with `razorpayButtonId`.
  */
-router.post('/initiate', async (req, res) => {
+function buildRazorpayButtonHTML(store) {
+  if (store.razorpayButtonHtml) {
+    // Trust this field as a full snippet pasted from Razorpay dashboard
+    return String(store.razorpayButtonHtml);
+  }
+
+  // Fallback: script tag with the stored Button ID
+  const buttonId = store.razorpayButtonId;
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Pay ${store.name || 'Store'}</title>
+  <style>
+    :root{--ink:#0f1221;--muted:#65697a}
+    *{box-sizing:border-box}
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Inter,Arial,sans-serif;margin:0;background:#fff;color:var(--ink)}
+    .wrap{max-width:560px;margin:0 auto;padding:24px}
+    .card{border:1px solid #e8e8ef;border-radius:14px;padding:20px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
+    h1{font-size:18px;margin:0 0 6px}
+    p{margin:0 0 14px;color:var(--muted)}
+    form{margin-top:10px}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>Pay ${store.name || 'Store'}</h1>
+      <p>Complete your payment securely via Razorpay.</p>
+      <form>
+        <script
+          src="https://checkout.razorpay.com/v1/payment-button.js"
+          data-payment_button_id="${buttonId}"
+          async>
+        </script>
+      </form>
+    </div>
+  </div>
+</body>
+</html>`;
+}
+
+/* ================== Razorpay Button Pay Page ================== */
+/**
+ * GET /api/pay/button/:storeId
+ * Opens a minimal page that contains only the Razorpay Payment Button for that store.
+ * Use a Chrome Custom Tab or WebView in the Android app to open this URL.
+ */
+router.get('/button/:storeId', async (req, res) => {
   try {
-    const { storeId, billAmount, userId = 'test_user', note } = req.body;
+    const { storeId } = req.params;
+    const store = await Store.findById(storeId).lean();
+    if (!store) return res.status(404).send('Store not found');
 
-    if (!storeId || !billAmount || isNaN(billAmount) || billAmount <= 0) {
-      return res.status(400).json({ error: 'Invalid storeId or billAmount' });
+    if (!store.paymentEnabled || store.paymentProvider !== 'razorpay_button') {
+      return res.status(400).send('Payments not enabled for this store');
     }
 
-    const store = await Store.findById(storeId);
-    if (!store) return res.status(404).json({ error: 'Store not found' });
-
-    // Adjust if your model uses a different field name
-    const storeVpaRaw = (store.vpa || store.upiVpa || '').trim().toLowerCase();
-    if (!isValidVpa(storeVpaRaw)) {
-      return res.status(400).json({ error: 'Store VPA not configured or invalid' });
+    if (!store.razorpayButtonHtml && !store.razorpayButtonId) {
+      return res.status(400).send('Razorpay button is not configured for this store');
     }
 
-    const { discount, payable } = computeDiscount(store, billAmount);
-    if (payable <= 0) {
-      return res.status(400).json({ error: 'Invalid payable amount after discount' });
-    }
-
-    // Generate orderId and sanitize UPI params
-    const orderId = cleanTr(uuidv4().replace(/-/g, '')); // use as tr
-    const upiNote = cleanTn(note || `Lizht order ${orderId}`);
-    // ✅ Prefer bank-verified display name if present
-    const pn = cleanPn(store.upiDisplayName || store.name || 'Merchant');
-    const pa = storeVpaRaw;
-    const am = twoDpStr(payable);
-    const tr = cleanTr(orderId);
-    const cu = 'INR';
-
-    // Record transaction as pending
-    const txn = await Transaction.create({
-      storeId,
-      userId,
-      billAmount: round2(billAmount),
-      discountPercent: Number(store.discountPercent || 0),
-      discountedAmount: round2(payable),
-      paymentStatus: 'pending',
-      upi: {
-        orderId: tr,      // keep same as tr
-        vpa: pa,
-        note: upiNote,
-        currency: cu
-      }
-    });
-
-    return res.status(200).json({
-      message: 'UPI txn initiated',
-      orderId: tr,                           // echo tr as orderId
-      originalAmount: round2(billAmount),
-      discountedAmount: round2(payable),
-      currency: cu,
-      store: store.name,
-      transactionId: txn._id,
-      upi: { pa, pn, am, tr, tn: upiNote, cu }
-    });
+    const html = buildRazorpayButtonHTML(store);
+    res.set('Content-Type', 'text/html; charset=utf-8');
+    return res.status(200).send(html);
   } catch (err) {
-    console.error('UPI INITIATE ERROR:', err);
-    return res.status(500).json({ error: 'Payment initiation failed' });
+    console.error('Serve Razorpay button page error:', err);
+    return res.status(500).send('Server error');
   }
 });
 
+/* ================== Razorpay Webhook (captured + failed) ================== */
 /**
- * POST /api/pay/verify
- * Body: { orderId, transactionId, response, resultCode }
- * - resultCode: Android Activity result (RESULT_OK = -1, RESULT_CANCELED = 0)
+ * Set this URL in Razorpay Dashboard:
+ *   POST https://<your-domain>/api/pay/razorpay/webhook
+ * Events: select at least "payment.captured" and "payment.failed"
+ * Secret: set a strong secret in .env as RAZORPAY_WEBHOOK_SECRET
+ *
+ * NOTE: We use express.raw only for this route to verify signatures correctly.
  */
-router.post('/verify', async (req, res) => {
+function verifyRazorpaySignature(rawBody, signature, secret) {
+  const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
   try {
-    const { orderId, transactionId, response, resultCode } = req.body;
-    if (!orderId && !transactionId) {
-      return res.status(400).json({ error: 'orderId or transactionId required' });
+    return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature));
+  } catch {
+    return false;
+  }
+}
+
+router.post('/razorpay/webhook', express.raw({ type: '*/*' }), async (req, res) => {
+  try {
+    const signature = req.headers['x-razorpay-signature'];
+    const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
+    if (!signature || !secret) return res.status(400).send('Missing webhook signature/secret');
+
+    const rawBody = req.body; // Buffer
+    if (!verifyRazorpaySignature(rawBody, signature, secret)) {
+      return res.status(400).send('Invalid signature');
     }
 
-    // Find the transaction
-    const findQuery = transactionId ? { _id: transactionId } : { 'upi.orderId': orderId };
-    const txn = await Transaction.findOne(findQuery);
-    if (!txn) return res.status(404).json({ error: 'Transaction not found' });
+    const event = JSON.parse(rawBody.toString('utf8'));
+    const evt = event.event;
 
-    // Idempotent final states
-    const current = String(txn.paymentStatus || '').toLowerCase();
-    if (current === 'success' || current === 'failed') {
-      return res.status(200).json({ message: 'Already finalized', transaction: txn });
+    // We care about payment.captured and payment.failed
+    if (evt !== 'payment.captured' && evt !== 'payment.failed') {
+      return res.status(200).send('ignored');
     }
 
-    // Interpret the UPI result
-    let status = 'pending';
-    let upiTxnId, upiApprovalRefNo, upiTxnRef;
+    const payment = event?.payload?.payment?.entity;
+    if (!payment) return res.status(200).send('no payment');
 
-    const rc = Number(resultCode);
-    if (Number.isFinite(rc)) {
-      if (rc === 0 && !response) {
-        // RESULT_CANCELED and no payload → treat as failed/cancelled
-        status = 'failed';
-      }
-      // RESULT_OK (-1) without response → treat as pending (some apps do this)
+    const provider = 'razorpay';
+    const providerPaymentId = payment.id;
+    const status = evt === 'payment.captured' ? 'success' : 'failed';
+
+    // Razorpay amounts are in paise
+    const amountInr = round2((payment.amount || 0) / 100);
+    const currency = payment.currency || 'INR';
+    const method = payment.method || '';
+
+    // Map to a store: recommended to put storeId in Button "Notes" in dashboard
+    const notedStoreId = payment?.notes?.storeId || payment?.notes?.store_id || null;
+    let storeId = null;
+
+    if (notedStoreId) {
+      const s = await Store.findById(notedStoreId).select('_id').lean();
+      if (s) storeId = s._id;
     }
 
-    if (response) {
-      const map = parseUpiResponse(response);
-      const s = (map['status'] || '').toLowerCase();
-      if (s === 'success') status = 'success';
-      else if (s === 'submitted') status = 'pending';
-      else if (s === 'failure' || s === 'failed') status = 'failed';
+    // Idempotent upsert by provider+providerPaymentId (handles retries)
+    await Transaction.findOneAndUpdate(
+      { provider, providerPaymentId },
+      {
+        $set: {
+          storeId,                     // may be null if not mapped
+          userId: null,                // not available from webhook
+          billAmount: amountInr,       // if you later pass original bill via notes, you can store that instead
+          discountPercent: null,       // unknown from webhook
+          discountedAmount: amountInr, // equals paid amount
+          paymentStatus: status,
+          provider,
+          providerPaymentId,
+          method,
+          currency,
+          metadata: {
+            notes: payment.notes || null
+          }
+        },
+        $setOnInsert: {
+          createdAt: new Date(payment.created_at * 1000)
+        }
+      },
+      { upsert: true, new: true }
+    );
 
-      // cleaned mapping
-      upiTxnId = map['txnid'] || map['txn_id'] || map['txnId'];
-      upiApprovalRefNo = map['approvalrefno'] || map['approval_ref_no'];
-      upiTxnRef = map['txnref'] || map['tr'] || orderId;
-    }
-
-    // Update & save
-    txn.paymentStatus = status;
-    txn.upi = {
-      ...(txn.upi || {}),
-      orderId: txn?.upi?.orderId || orderId,
-      rawResponse: response || txn?.upi?.rawResponse,
-      txnId: upiTxnId || txn?.upi?.txnId,
-      approvalRefNo: upiApprovalRefNo || txn?.upi?.approvalRefNo,
-      txnRef: upiTxnRef || txn?.upi?.txnRef
-    };
-    await txn.save();
-
-    const payload = {
-      message: status === 'success' ? 'Payment success' :
-               status === 'failed'  ? 'Payment failed'  :
-                                      'Payment pending',
-      transaction: txn
-    };
-    return res.status(status === 'failed' ? 400 : 200).json(payload);
+    return res.status(200).send('ok');
   } catch (err) {
-    console.error('UPI VERIFY ERROR:', err);
-    return res.status(500).json({ error: 'Payment verification failed' });
+    console.error('Webhook error:', err);
+    return res.status(500).send('Server error');
   }
 });
 
@@ -273,7 +245,7 @@ router.get('/daily-report/:storeId/csv', async (req, res) => {
       ...transactions.map(txn => ([
         moment(txn.createdAt).format('HH:mm'),
         round2(txn.billAmount),
-        Number(txn.discountPercent || 0),
+        txn.discountPercent ?? '',
         round2(txn.discountedAmount || 0)
       ]))
     ];
@@ -303,12 +275,11 @@ router.get('/transactions', async (_req, res) => {
       discountPercent: txn.discountPercent,
       discountedAmount: txn.discountedAmount,
       paymentStatus: txn.paymentStatus,
-      upi: txn.upi ? {
-        orderId: txn.upi.orderId,
-        txnId: txn.upi.txnId,
-        approvalRefNo: txn.upi.approvalRefNo,
-        txnRef: txn.upi.txnRef
-      } : undefined,
+      provider: txn.provider,
+      providerPaymentId: txn.providerPaymentId,
+      method: txn.method,
+      currency: txn.currency,
+      metadata: txn.metadata,
       createdAt: txn.createdAt
     }));
 

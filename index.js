@@ -13,8 +13,29 @@ const PORT = Number(process.env.PORT) || 5000;
 const HOST = '0.0.0.0';   // listen on all interfaces so other devices can reach it
 
 // ---- Middleware ----
-app.use(cors());
-app.use(express.json());
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+
+// CORS (open or restrict with ALLOWED_ORIGINS)
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
+
+app.use(cors({
+  origin: allowedOrigins.length ? allowedOrigins : true,
+  methods: ['GET','POST','PUT','PATCH','DELETE','OPTIONS'],
+  allowedHeaders: ['Content-Type','Authorization'],
+}));
+
+// Important: skip JSON parsing for Razorpay webhook (uses raw body)
+const bodyParser = require('body-parser');
+app.use((req, res, next) => {
+  if (req.originalUrl.startsWith('/api/pay/razorpay/webhook')) {
+    return bodyParser.raw({ type: '*/*' })(req, res, next);
+  }
+  return express.json()(req, res, next);
+});
 
 // ---- Routes ----
 const productRoutes  = require('./routes/productRoutes');
