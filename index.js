@@ -9,7 +9,7 @@ const { authRequired } = require('./utils/auth');
 const app = express();
 
 // ---- Config ----
-const PORT = Number(process.env.PORT) || 5000;
+const PORT = process.env.PORT || 5000;
 const HOST = '0.0.0.0';   // listen on all interfaces so other devices can reach it
 
 // ---- Middleware ----

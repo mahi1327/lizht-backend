@@ -5,50 +5,96 @@ const moment = require('moment');
 
 const Store = require('../models/Store');
 const Transaction = require('../models/Transaction');
-const { authRequired } = require('../utils/auth'); // <-- NEW: use your existing auth
+const { authRequired } = require('../utils/auth');
 
 const router = express.Router();
 
 /* ======================= Helpers ======================= */
 
 const round2 = n => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
-
-// keep to 2dp string
 const twoDpStr = n => round2(n).toFixed(2);
 
+// pull id from either {_id,id,sub} or string token
+function getUserIdFromReq(req) {
+  const u = req.user;
+  if (!u) return null;
+  if (typeof u === 'string') return u;
+  if (typeof u === 'object') return u._id || u.id || u.sub || u.userId || null;
+  return null;
+}
+
+// if someone pasted a full <form><script ... data-payment_button_id="...">…</script></form>
+function extractButtonId(html) {
+  const m = String(html || '').match(/data-payment_button_id="([^"]+)"/i);
+  return m && m[1] ? m[1] : null;
+}
+
 /**
- * Render a very small HTML page with the Razorpay Payment Button embedded.
- * Prefers `store.razorpayButtonHtml` (verbatim). Falls back to script with `razorpayButtonId`.
+ * Render a small, mobile-friendly page that embeds the Razorpay Payment Button.
+ * We ALWAYS render our wrapper with CSS so the button is centered & large.
  */
 function buildRazorpayButtonHTML(store) {
-  if (store.razorpayButtonHtml) {
-    // Trust this field as a full snippet pasted from Razorpay dashboard
-    return String(store.razorpayButtonHtml);
-  }
+  const buttonId = store.razorpayButtonId || extractButtonId(store.razorpayButtonHtml);
+  const title = store.name || 'Store';
 
-  // Fallback: script tag with the stored Button ID
-  const buttonId = store.razorpayButtonId;
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Pay ${store.name || 'Store'}</title>
+  <meta
+    name="viewport"
+    content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1"
+  />
+  <title>Pay ${title}</title>
   <style>
-    :root{--ink:#0f1221;--muted:#65697a}
-    *{box-sizing:border-box}
-    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Inter,Arial,sans-serif;margin:0;background:#fff;color:var(--ink)}
-    .wrap{max-width:560px;margin:0 auto;padding:24px}
-    .card{border:1px solid #e8e8ef;border-radius:14px;padding:20px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
-    h1{font-size:18px;margin:0 0 6px}
-    p{margin:0 0 14px;color:var(--muted)}
-    form{margin-top:10px}
+    :root { --ink:#0f1221; --muted:#65697a; --card:#ffffff; --border:#e8e8ef; }
+
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Inter, Arial, sans-serif;
+      background: #f7f8fb;
+      color: var(--ink);
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+    .container {
+      min-height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .card {
+      width: 100%;
+      max-width: 460px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px;
+      box-shadow: 0 2px 12px rgba(0,0,0,.06);
+    }
+    h1 { font-size: 20px; margin: 0 0 6px; }
+    p  { margin: 0 0 12px; color: var(--muted); }
+    form { margin-top: 10px; }
+
+    /* Make the embedded Razorpay button big & full-width */
+    .razorpay-payment-button {
+      display: block !important;
+      width: 100% !important;
+      height: 52px !important;
+      line-height: 52px !important;
+      border-radius: 12px !important;
+      font-size: 18px !important;
+      font-weight: 700 !important;
+    }
   </style>
 </head>
 <body>
-  <div class="wrap">
+  <div class="container">
     <div class="card">
-      <h1>Pay ${store.name || 'Store'}</h1>
+      <h1>Pay ${title}</h1>
       <p>Complete your payment securely via Razorpay.</p>
       <form>
         <script
@@ -67,7 +113,6 @@ function buildRazorpayButtonHTML(store) {
 /**
  * GET /api/pay/button/:storeId
  * Opens a minimal page that contains only the Razorpay Payment Button for that store.
- * Use a WebView in the Android app to open this URL.
  */
 router.get('/button/:storeId', async (req, res) => {
   try {
@@ -79,7 +124,8 @@ router.get('/button/:storeId', async (req, res) => {
       return res.status(400).send('Payments not enabled for this store');
     }
 
-    if (!store.razorpayButtonHtml && !store.razorpayButtonId) {
+    const hasId = store.razorpayButtonId || extractButtonId(store.razorpayButtonHtml);
+    if (!hasId) {
       return res.status(400).send('Razorpay button is not configured for this store');
     }
 
@@ -94,12 +140,9 @@ router.get('/button/:storeId', async (req, res) => {
 
 /* ================== Razorpay Webhook (captured + failed) ================== */
 /**
- * Set this URL in Razorpay Dashboard:
- *   POST https://<your-domain>/api/pay/razorpay/webhook
- * Events: select at least "payment.captured" and "payment.failed"
- * Secret: set a strong secret in .env as RAZORPAY_WEBHOOK_SECRET
- *
- * NOTE: We use express.raw only for this route to verify signatures correctly.
+ * POST https://<your-domain>/api/pay/razorpay/webhook
+ * Events: "payment.captured" and "payment.failed"
+ * Secret: RAZORPAY_WEBHOOK_SECRET
  */
 function verifyRazorpaySignature(rawBody, signature, secret) {
   const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
@@ -124,7 +167,6 @@ router.post('/razorpay/webhook', express.raw({ type: '*/*' }), async (req, res) 
     const event = JSON.parse(rawBody.toString('utf8'));
     const evt = event.event;
 
-    // We care about payment.captured and payment.failed
     if (evt !== 'payment.captured' && evt !== 'payment.failed') {
       return res.status(200).send('ignored');
     }
@@ -136,38 +178,35 @@ router.post('/razorpay/webhook', express.raw({ type: '*/*' }), async (req, res) 
     const providerPaymentId = payment.id;
     const status = evt === 'payment.captured' ? 'success' : 'failed';
 
-    // Razorpay amounts are in paise
+    // Razorpay amounts are paise
     const amountInr = round2((payment.amount || 0) / 100);
     const currency = payment.currency || 'INR';
     const method = payment.method || '';
 
-    // Map to a store: recommended to put storeId in Button "Notes" in dashboard
+    // Optional mapping to a store via Notes
     const notedStoreId = payment?.notes?.storeId || payment?.notes?.store_id || null;
     let storeId = null;
-
     if (notedStoreId) {
       const s = await Store.findById(notedStoreId).select('_id').lean();
       if (s) storeId = s._id;
     }
 
-    // Idempotent upsert by provider+providerPaymentId (handles retries)
+    // Idempotent upsert by provider+providerPaymentId
     await Transaction.findOneAndUpdate(
       { provider, providerPaymentId },
       {
         $set: {
           storeId,                     // may be null if not mapped
-          userId: null,                // not available from webhook
-          billAmount: amountInr,       // if you pass original bill via notes, set that instead
-          discountPercent: null,       // unknown from webhook
-          discountedAmount: amountInr, // equals paid amount
+          userId: null,                // webhooks don't know your user
+          billAmount: amountInr,
+          discountPercent: null,
+          discountedAmount: amountInr,
           paymentStatus: status,
           provider,
           providerPaymentId,
           method,
           currency,
-          metadata: {
-            notes: payment.notes || null
-          }
+          metadata: { notes: payment.notes || null }
         },
         $setOnInsert: {
           createdAt: new Date(payment.created_at * 1000)
@@ -185,7 +224,6 @@ router.post('/razorpay/webhook', express.raw({ type: '*/*' }), async (req, res) 
 
 /* ================== Reporting & Lists ================== */
 
-/** GET /api/pay/daily-report/:storeId */
 router.get('/daily-report/:storeId', async (req, res) => {
   try {
     const { storeId } = req.params;
@@ -223,7 +261,6 @@ router.get('/daily-report/:storeId', async (req, res) => {
   }
 });
 
-/** GET /api/pay/daily-report/:storeId/csv */
 router.get('/daily-report/:storeId/csv', async (req, res) => {
   try {
     const { storeId } = req.params;
@@ -261,7 +298,8 @@ router.get('/daily-report/:storeId/csv', async (req, res) => {
   }
 });
 
-/** GET /api/pay/transactions */
+/* ================== Lists ================== */
+
 router.get('/transactions', async (_req, res) => {
   try {
     const transactions = await Transaction.find()
@@ -291,27 +329,17 @@ router.get('/transactions', async (_req, res) => {
   }
 });
 
-/** GET /api/pay/transactions/store/:storeId */
-router.get('/transactions/store/:storeId', async (req, res) => {
-  try {
-    const { storeId } = req.params;
-    const transactions = await Transaction.find({ storeId }).sort({ createdAt: -1 });
-    res.status(200).json(transactions);
-  } catch (err) {
-    console.error('STORE TXN ERROR:', err);
-    res.status(500).json({ error: 'Failed to fetch store transactions' });
-  }
-});
+/* ================== User-scoped lists (auth) ================== */
 
-/* ================== NEW: User-scoped lists ================== */
-
-/** GET /api/pay/transactions/mine (requires auth) */
 router.get('/transactions/mine', authRequired, async (req, res) => {
   try {
-    const userId = req.user?.id || req.user?._id || req.user; // depends on your auth
-    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+    const userId = getUserIdFromReq(req);
+    if (!userId || typeof userId !== 'string') {
+      return res.status(401).json({ error: 'Unauthorized: no user id' });
+    }
 
-    const txns = await Transaction.find({ userId }).sort({ createdAt: -1 })
+    const txns = await Transaction.find({ userId: String(userId) })
+      .sort({ createdAt: -1 })
       .populate('storeId', 'name');
 
     const formatted = txns.map(txn => ({
@@ -337,14 +365,16 @@ router.get('/transactions/mine', authRequired, async (req, res) => {
   }
 });
 
-/** GET /api/pay/transactions/store/:storeId/mine (requires auth) */
 router.get('/transactions/store/:storeId/mine', authRequired, async (req, res) => {
   try {
-    const userId = req.user?.id || req.user?._id || req.user;
-    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+    const userId = getUserIdFromReq(req);
+    if (!userId || typeof userId !== 'string') {
+      return res.status(401).json({ error: 'Unauthorized: no user id' });
+    }
 
     const { storeId } = req.params;
-    const txns = await Transaction.find({ storeId, userId }).sort({ createdAt: -1 })
+    const txns = await Transaction.find({ storeId, userId: String(userId) })
+      .sort({ createdAt: -1 })
       .populate('storeId', 'name');
 
     const formatted = txns.map(txn => ({
