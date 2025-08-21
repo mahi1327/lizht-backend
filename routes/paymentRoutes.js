@@ -23,19 +23,27 @@ function getUserIdFromReq(req) {
   return null;
 }
 
-// if someone pasted a full <form><script ... data-payment_button_id="...">…</script></form>
+// if someone pasted a full <form><script ... data-payment_button_id="...">
 function extractButtonId(html) {
   const m = String(html || '').match(/data-payment_button_id="([^"]+)"/i);
   return m && m[1] ? m[1] : null;
 }
 
+// only allow safe chars for uid to avoid XSS/HTML issues
+function sanitizeUid(s) {
+  return String(s || '').replace(/[^A-Za-z0-9_\-]/g, '').slice(0, 64);
+}
+
 /**
  * Render a small, mobile-friendly page that embeds the Razorpay Payment Button.
  * We ALWAYS render our wrapper with CSS so the button is centered & large.
+ * We also add hidden inputs so Razorpay sends notes[userId] & notes[storeId].
  */
-function buildRazorpayButtonHTML(store) {
+function buildRazorpayButtonHTML(store, uid) {
   const buttonId = store.razorpayButtonId || extractButtonId(store.razorpayButtonHtml);
   const title = store.name || 'Store';
+  const safeUid = sanitizeUid(uid);
+  const storeIdStr = String(store._id || '');
 
   return `<!doctype html>
 <html lang="en">
@@ -97,6 +105,10 @@ function buildRazorpayButtonHTML(store) {
       <h1>Pay ${title}</h1>
       <p>Complete your payment securely via Razorpay.</p>
       <form>
+        <!-- These hidden fields travel back in Razorpay payload as payment.notes -->
+        <input type="hidden" name="notes[storeId]" value="${storeIdStr}">
+        ${safeUid ? `<input type="hidden" name="notes[userId]" value="${safeUid}">` : ''}
+
         <script
           src="https://checkout.razorpay.com/v1/payment-button.js"
           data-payment_button_id="${buttonId}"
@@ -111,8 +123,8 @@ function buildRazorpayButtonHTML(store) {
 
 /* ================== Razorpay Button Pay Page ================== */
 /**
- * GET /api/pay/button/:storeId
- * Opens a minimal page that contains only the Razorpay Payment Button for that store.
+ * GET /api/pay/button/:storeId?uid=<USER_ID>
+ * Opened inside your app (WebView/CustomTabs). We use ?uid to tag the payment to the current user.
  */
 router.get('/button/:storeId', async (req, res) => {
   try {
@@ -129,7 +141,8 @@ router.get('/button/:storeId', async (req, res) => {
       return res.status(400).send('Razorpay button is not configured for this store');
     }
 
-    const html = buildRazorpayButtonHTML(store);
+    const uid = req.query.uid || '';
+    const html = buildRazorpayButtonHTML(store, uid);
     res.set('Content-Type', 'text/html; charset=utf-8');
     return res.status(200).send(html);
   } catch (err) {
@@ -183,13 +196,17 @@ router.post('/razorpay/webhook', express.raw({ type: '*/*' }), async (req, res) 
     const currency = payment.currency || 'INR';
     const method = payment.method || '';
 
-    // Optional mapping to a store via Notes
+    // Map to a store & user via Notes
     const notedStoreId = payment?.notes?.storeId || payment?.notes?.store_id || null;
+    const notedUserId = payment?.notes?.userId || payment?.notes?.user_id || null;
+
     let storeId = null;
     if (notedStoreId) {
       const s = await Store.findById(notedStoreId).select('_id').lean();
       if (s) storeId = s._id;
     }
+
+    const userId = notedUserId ? String(notedUserId) : null;
 
     // Idempotent upsert by provider+providerPaymentId
     await Transaction.findOneAndUpdate(
@@ -197,7 +214,7 @@ router.post('/razorpay/webhook', express.raw({ type: '*/*' }), async (req, res) 
       {
         $set: {
           storeId,                     // may be null if not mapped
-          userId: null,                // webhooks don't know your user
+          userId,                      // now linked to the payer when provided
           billAmount: amountInr,
           discountPercent: null,
           discountedAmount: amountInr,
